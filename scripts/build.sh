@@ -63,6 +63,58 @@ git -C /tmp/airhand fetch --depth 1 origin "$AIRHAND_REF"
 git -C /tmp/airhand checkout --detach FETCH_HEAD
 cd /tmp/airhand
 
+# MT7621 is a 32-bit MIPS target without native 64-bit atomics. The upstream
+# server currently uses AtomicU64 only for connection IDs and byte counters.
+# Apply a build-only Mutex-backed compatibility shim to this temporary checkout;
+# the official Airhand repository and its files are never modified.
+python3 - <<'PY'
+from pathlib import Path
+
+broker = Path("server/src/broker/mod.rs")
+relay = Path("server/src/broker/relay.rs")
+
+src = broker.read_text()
+old_import = "use std::sync::atomic::{AtomicU64, Ordering};"
+assert src.count(old_import) == 1, "Unexpected AtomicU64 import in broker/mod.rs"
+src = src.replace(old_import, """use std::sync::Mutex;
+
+// MIPS32 has no native 64-bit atomic operations. Keep the same small API for
+// these diagnostic counters and connection IDs using a mutex fallback.
+pub(super) enum Ordering { Relaxed }
+
+pub(super) struct AtomicU64(Mutex<u64>);
+
+impl AtomicU64 {
+    pub(super) fn new(value: u64) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    pub(super) fn load(&self, _ordering: Ordering) -> u64 {
+        *self.0.lock().expect("AtomicU64 fallback mutex poisoned")
+    }
+
+    pub(super) fn fetch_add(&self, value: u64, _ordering: Ordering) -> u64 {
+        let mut current = self.0.lock().expect("AtomicU64 fallback mutex poisoned");
+        let previous = *current;
+        *current = current.wrapping_add(value);
+        previous
+    }
+}
+
+impl Default for AtomicU64 {
+    fn default() -> Self { Self::new(0) }
+}""")
+broker.write_text(src)
+
+src = relay.read_text()
+old_import = "use std::sync::atomic::{AtomicU64, Ordering};"
+assert src.count(old_import) == 1, "Unexpected AtomicU64 import in broker/relay.rs"
+src = src.replace(old_import, "use super::{AtomicU64, Ordering};")
+relay.write_text(src)
+
+print("Applied temporary MIPS32 AtomicU64 mutex fallback.")
+PY
+
 echo "Official commit: $(git rev-parse HEAD)"
 test -f Cargo.lock
 test -f server/Cargo.toml
