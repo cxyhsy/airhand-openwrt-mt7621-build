@@ -1,6 +1,8 @@
 name: Build Airhand Server for MT7621
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       airhand_ref:
